@@ -145,12 +145,29 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme
 // ============================================================================ home screen
 
 async function renderHome() {
-  const all = (await store.listDocs()).sort((a, b) => b.opened - a.opened);
-  const recent = $('recent'), dock = $('dock');
-  recent.innerHTML = ''; dock.innerHTML = '';
+  const lib = (await store.listDocs()).sort((a, b) => b.opened - a.opened);
+  const all = lib.filter(m => !m.note), notes = lib.filter(m => m.note);
+  const recent = $('recent'), dock = $('dock'), nb = $('notes');
+  recent.innerHTML = ''; dock.innerHTML = ''; nb.innerHTML = '';
   $('empty').hidden = all.length > 0;
   recent.hidden = !all.length;
   const now = Date.now();
+  // Notes centre
+  nb.append(el('div', { class: 'ncard new', onclick: newNoteFullScreen }, el('div', { text: '＋' }), el('div', { class: 'ns', text: 'New note' })));
+  for (const m of notes) {
+    const card = el('div', { class: 'ncard', onclick: () => openDoc(m.id) },
+      el('div', { class: 'ni', text: '📝' }),
+      el('div', { class: 'nn', text: stripPdf(m.name) }),
+      el('div', { class: 'ns', text: `${m.pages || 1} page${(m.pages || 1) > 1 ? 's' : ''} · ${rel(now - m.opened)}` }));
+    card.addEventListener('contextmenu', e => { e.preventDefault(); itemMenu(m, e.clientX, e.clientY); });
+    longPress(card, (x, y) => itemMenu(m, x, y));
+    nb.append(card);
+  }
+  for (const m of lib.filter(m => m.note && m.pinned)) {
+    const chip = el('div', { class: 'chip', text: '📝 ' + short(stripPdf(m.name)), onclick: () => openDoc(m.id) });
+    longPress(chip, (x, y) => itemMenu(m, x, y));
+    dock.append(chip);
+  }
   for (const m of all) {
     const ago = rel(now - m.opened);
     const row = el('div', { class: 'row', onclick: () => openDoc(m.id) },
@@ -210,12 +227,13 @@ function itemMenu(m, x, y) {
 }
 
 async function renameMeta(m) {
-  const n = await ask('Rename PDF', stripPdf(m.name), { ok: 'Rename' });
+  const n = await ask(m.note ? 'Rename note' : 'Rename PDF', stripPdf(m.name), { ok: 'Rename' });
   if (!n || !n.trim()) return;
   m.name = withPdf(n.trim().replace(/[\\/:*?"<>|]/g, '_'));
   await store.putDoc(m);
   const d = docs.find(x => x.id === m.id);
   if (d) { d.meta.name = m.name; updateTitle(); renderTabs(); }
+  if (noteDoc && noteDoc.id === m.id) { noteDoc.meta.name = m.name; refreshNoteBtns(); }
   renderHome();
   toast('Renamed to ' + m.name);
 }
@@ -277,14 +295,17 @@ class Doc {
 }
 
 const docs = [];
-let cur = null;
+let cur = null;      // the document that tools, undo pill and menus act on (last one touched)
+let mainDoc = null;  // the document shown full-screen in the viewer
+let noteDoc = null;  // the note floating over it, if any
 
 async function openDoc(id) {
   const open = docs.find(d => d.id === id);
   if (open) { showViewer(); switchTo(open); return; }
   const meta = await store.getDoc(id);
   if (!meta) return toast('File not found in library');
-  if (docs.length && !S.get('tabs')) closeDoc(cur, true);
+  if (noteDoc && noteDoc.id === id) closeNote();
+  if (docs.length && !S.get('tabs')) closeDoc(mainDoc, true);
   const d = new Doc(meta);
   d.pv = new PdfView(d.host, callbacksFor(d));
   d.pv.annots = d.annots;
@@ -343,8 +364,8 @@ function destroyPdf(p) {
 
 function callbacksFor(d) {
   return {
-    onPageChanged: (p, n) => { if (d === cur) $('pageind') && ($('pageind').textContent = `${p + 1} / ${n}`); savePosSoon(d); },
-    onSingleTap: () => { if (d === cur) toggleChrome(); },
+    onPageChanged: (p, n) => { if (d === mainDoc) $('pageind') && ($('pageind').textContent = `${p + 1} / ${n}`); savePosSoon(d); },
+    onSingleTap: () => { if (d === mainDoc) toggleChrome(); },
     onLongPress: (x, y, hit, cx, cy) => { if (d === cur) longPressMenu(x, y, hit, cx, cy); },
     onAnnotFinished: (a) => addAnnots(d, [a]),
     onEraseAt: (p, x, y) => eraseAt(d, p, x, y),
@@ -364,13 +385,15 @@ function callbacksFor(d) {
 }
 
 function switchTo(d) {
-  if (cur && cur !== d) {
-    savePos(cur);
+  const prev = mainDoc;
+  if (prev && prev !== d) {
+    savePos(prev);
     exitModes();
-    cur.host.hidden = true;
-    cur.pv.trim();
+    prev.host.hidden = true;
+    prev.pv.trim();
   }
-  cur = d;
+  mainDoc = d; cur = d;
+  syncNoteFocus();
   d.host.hidden = false;
   d.pv.onResize();
   d.pv.invalidate();
@@ -381,15 +404,17 @@ function switchTo(d) {
 function closeDoc(d, silent) {
   if (!d) return;
   savePos(d);
-  if (d === cur) exitModes();
+  if (d === cur || d === mainDoc) exitModes();
+  flushPersist(d);
   d.pv.destroy();
   d.host.remove();
   if (d.pdf) destroyPdf(d.pdf);
   const i = docs.indexOf(d);
   docs.splice(i, 1);
-  if (cur === d) cur = null;
-  if (!docs.length) { if (!silent) showHome(); return; }
-  if (!cur) switchTo(docs[Math.min(i, docs.length - 1)]);
+  if (mainDoc === d) mainDoc = null;
+  if (cur === d) cur = noteDoc;
+  if (!docs.length) { mainDoc = null; if (!silent) showHome(); return; }
+  if (!mainDoc) switchTo(docs[Math.min(i, docs.length - 1)]);
   renderTabs();
 }
 
@@ -400,7 +425,7 @@ function renderTabs() {
   t.hidden = !show;
   if (!show) return;
   for (const d of docs) {
-    t.append(el('div', { class: 'tab' + (d === cur ? ' on' : ''), onclick: () => switchTo(d) },
+    t.append(el('div', { class: 'tab' + (d === mainDoc ? ' on' : ''), onclick: () => switchTo(d) },
       el('span', { text: (d.dirty ? '• ' : '') + d.name }),
       el('button', { text: '✕', title: 'Close tab', onclick: (e) => { e.stopPropagation(); closeDoc(d); } })));
   }
@@ -408,9 +433,10 @@ function renderTabs() {
 }
 
 function updateTitle() {
-  if (!cur) return;
-  $('title').textContent = (cur.dirty ? '• ' : '') + cur.name;
-  document.title = cur.name + ' — Pdf viewer by Gajju';
+  const d = mainDoc || cur;
+  if (!d) return;
+  $('title').textContent = (d.dirty ? '• ' : '') + stripPdf(d.name);
+  document.title = d.name + ' — Pdf viewer by Gajju';
 }
 
 function showViewer() {
@@ -421,6 +447,7 @@ function showViewer() {
 }
 
 function showHome() {
+  closeNote();
   for (const d of docs) savePos(d);
   $('viewer').hidden = true;
   $('home').hidden = false;
@@ -435,6 +462,7 @@ function persistSoon(d) {
   clearTimeout(saveTimers.get(d.id));
   saveTimers.set(d.id, setTimeout(() => persist(d), 600));
 }
+function flushPersist(d) { if (saveTimers.has(d.id)) { clearTimeout(saveTimers.get(d.id)); saveTimers.delete(d.id); persist(d); } }
 function persist(d) {
   d.meta.annots = d.annots.map(a => a.toJSON());
   d.meta.wm = d.wm ? { ...d.wm } : null;
@@ -465,7 +493,7 @@ pill.append(undoBtn, redoBtn, saveBtn);
 
 function setupPill() {
   $('area').append(pageInd, pill);
-  for (const [b, fn] of [[undoBtn, doUndo], [redoBtn, doRedo], [saveBtn, () => save(cur)]]) {
+  for (const [b, fn] of [[undoBtn, () => doUndo()], [redoBtn, () => doRedo()], [saveBtn, () => save(cur)]]) {
     let sx, sy, ox, oy, drag = false;
     b.addEventListener('pointerdown', e => {
       e.stopPropagation(); e.preventDefault();
@@ -537,27 +565,28 @@ function markDirty(d) {
   d.pv.invalidate();
   persistSoon(d);
   if (d === cur) { updateTitle(); refreshUndo(); pillActivity(); }
+  if (d === noteDoc) refreshNoteBtns();
   if (!was) renderTabs();
 }
 
-async function doUndo() {
-  if (!cur) return;
-  const a = cur.undo.pop();
+async function doUndo(d = cur) {
+  if (!d) return;
+  const a = d.undo.pop();
   if (!a) return toast('Nothing to undo');
-  cur.pv.setSelection([]);
+  d.pv.setSelection([]);
   await a.undo();
-  cur.redo.push(a);
-  markDirty(cur);
+  d.redo.push(a);
+  markDirty(d);
 }
 
-async function doRedo() {
-  if (!cur) return;
-  const a = cur.redo.pop();
+async function doRedo(d = cur) {
+  if (!d) return;
+  const a = d.redo.pop();
   if (!a) return toast('Nothing to redo');
-  cur.pv.setSelection([]);
+  d.pv.setSelection([]);
   await a.redo();
-  cur.undo.push(a);
-  markDirty(cur);
+  d.undo.push(a);
+  markDirty(d);
 }
 
 function addAnnots(d, items) {
@@ -632,6 +661,211 @@ async function runDocOp(d, label, fn, remap, doneMsg) {
     unbusy();
     toast(typeof doneMsg === 'function' ? doneMsg() : doneMsg || 'Done — undo available', 3500);
   } catch (e) { fail(e); }
+}
+
+
+// ============================================================================ notes (home Notes centre + floating note)
+
+const PAPERS = [['blank', '⬜ Blank'], ['lined', '📏 Lined'], ['grid', '▦ Grid'], ['dots', '⠿ Dotted']];
+
+function choosePaper() {
+  return new Promise(res => {
+    let done = false;
+    const box = el('div', { class: 'presets', style: { flexWrap: 'wrap' } });
+    const cancel = () => { if (!done) { done = true; res(null); } };
+    const d = dialog({ title: 'New note — paper', body: box, buttons: [{ label: 'Cancel', action: cancel }], onCancel: cancel });
+    for (const [k, label] of PAPERS) box.append(el('button', { text: label, style: { minWidth: '45%', outline: S.get('notePaper') === k ? '2px solid var(--accent)' : '' }, onclick: () => { done = true; S.set('notePaper', k); d.close(); res(k); } }));
+  });
+}
+
+async function createNote(paper) {
+  const all = await store.listDocs();
+  let n = all.filter(m => m.note).length + 1;
+  while (all.some(m => m.name === `Note ${n}.pdf`)) n++;
+  const bytes = await ops.notePdf(paper, 1);
+  const id = 'note-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const m = { id, name: `Note ${n}.pdf`, pages: 1, opened: Date.now(), pinned: false, pos: [0, 0, 1], annots: [], wm: null, note: true, paper };
+  await store.putBytes(id, bytes);
+  await store.putDoc(m);
+  return m;
+}
+
+async function newNoteFullScreen() {
+  const paper = await choosePaper();
+  if (!paper) return;
+  try { const m = await createNote(paper); await openDoc(m.id); toast('Note ready — long-press for write & draw tools'); } catch (e) { fail(e); }
+}
+
+async function newNoteFloating() {
+  const paper = await choosePaper();
+  if (!paper) return;
+  try { const m = await createNote(paper); await openNote(m.id); } catch (e) { fail(e); }
+}
+
+async function notesMenu(x, y) {
+  const notes = (await store.listDocs()).filter(m => m.note).sort((a, b) => b.opened - a.opened).slice(0, 8);
+  menu([
+    { header: 'Notes — float over this PDF' },
+    { label: '＋ New note…', action: newNoteFloating },
+    ...notes.map(m => ({ label: (noteDoc && noteDoc.id === m.id ? '✓ ' : '📝 ') + stripPdf(m.name), action: () => openNote(m.id) })),
+    noteDoc ? { label: '✏️ Rename this note…', action: () => renameMeta(noteDoc.meta) } : null,
+    noteDoc ? { label: '✕ Close floating note', action: closeNote } : null,
+  ], x, y);
+}
+
+// ---- floating panel
+
+const notePanel = el('div', { class: 'notepanel', hidden: true });
+const noteTitle = el('div', { class: 'nt' });
+const nUndo = el('button', { text: '↶', title: 'Undo in note' }), nRedo = el('button', { text: '↷', title: 'Redo in note' });
+const noteBody = el('div', { class: 'npbody' });
+const noteGrip = el('div', { class: 'npgrip', title: 'Resize' });
+const noteBubble = el('div', { class: 'notebubble', text: '📝', hidden: true, title: 'Show note' });
+
+function setupNotePanel() {
+  const head = el('div', { class: 'nphead' }, noteTitle, nUndo, nRedo,
+    el('button', { text: '＋', title: 'Add page', onclick: addNotePage }),
+    el('button', { text: '⤢', title: 'Open full screen', onclick: () => { const id = noteDoc && noteDoc.id; closeNote(); if (id) openDoc(id); } }),
+    el('button', { text: '–', title: 'Minimise', onclick: () => minimiseNote(true) }),
+    el('button', { text: '✕', title: 'Close note', onclick: closeNote }));
+  nUndo.onclick = () => noteDoc && doUndo(noteDoc);
+  nRedo.onclick = () => noteDoc && doRedo(noteDoc);
+  noteTitle.onclick = (e) => notesMenu(e.clientX, e.clientY + 10);
+  notePanel.append(head, noteBody, noteGrip);
+  $('area').append(notePanel, noteBubble);
+  // drag the panel by its header, resize by the corner
+  const drag = (handle, onMove) => {
+    let sx, sy, g0, moved;
+    handle.addEventListener('pointerdown', e => {
+      if (e.target.closest('button')) return;
+      e.preventDefault(); e.stopPropagation();
+      handle.setPointerCapture(e.pointerId);
+      sx = e.clientX; sy = e.clientY; moved = false;
+      g0 = { x: notePanel.offsetLeft, y: notePanel.offsetTop, w: notePanel.offsetWidth, h: notePanel.offsetHeight, bx: noteBubble.offsetLeft, by: noteBubble.offsetTop };
+    });
+    handle.addEventListener('pointermove', e => {
+      if (!handle.hasPointerCapture(e.pointerId)) return;
+      if (Math.hypot(e.clientX - sx, e.clientY - sy) > 5) moved = true;
+      if (moved) onMove(g0, e.clientX - sx, e.clientY - sy);
+    });
+    handle.addEventListener('pointerup', e => { if (handle.hasPointerCapture(e.pointerId)) { handle.releasePointerCapture(e.pointerId); if (moved) saveNoteGeom(); else if (handle === noteBubble) minimiseNote(false); } });
+  };
+  drag(head, (g, dx, dy) => placeNote(g.x + dx, g.y + dy, g.w, g.h));
+  drag(noteGrip, (g, dx, dy) => placeNote(g.x, g.y, g.w + dx, g.h + dy));
+  drag(noteBubble, (g, dx, dy) => { const A = $('area'); noteBubble.style.left = Math.max(0, Math.min(A.clientWidth - 52, g.bx + dx)) + 'px'; noteBubble.style.top = Math.max(0, Math.min(A.clientHeight - 52, g.by + dy)) + 'px'; });
+  // whichever surface you touch becomes the one the tools, undo pill and item bar act on
+  $('area').addEventListener('pointerdown', e => {
+    if (noteDoc && notePanel.contains(e.target)) focusDoc(noteDoc);
+    else if (mainDoc && mainDoc.host.contains(e.target)) focusDoc(mainDoc);
+  }, true);
+}
+
+function placeNote(x, y, w, h) {
+  const A = $('area'), W = A.clientWidth, H = A.clientHeight;
+  w = Math.max(260, Math.min(W - 8, w)); h = Math.max(220, Math.min(H - 8, h));
+  x = Math.max(4, Math.min(W - w - 4, x)); y = Math.max(4, Math.min(H - h - 4, y));
+  Object.assign(notePanel.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+}
+
+function saveNoteGeom() {
+  const A = $('area'), g = S.get('noteGeom') || {};
+  g[orient()] = [notePanel.offsetLeft / A.clientWidth, notePanel.offsetTop / A.clientHeight, notePanel.offsetWidth / A.clientWidth, notePanel.offsetHeight / A.clientHeight];
+  S.set('noteGeom', g);
+}
+
+function restoreNoteGeom() {
+  const A = $('area'), W = A.clientWidth, H = A.clientHeight;
+  const g = (S.get('noteGeom') || {})[orient()] || (W > H ? [0.6, 0.12, 0.38, 0.72] : [0.08, 0.5, 0.84, 0.44]);
+  placeNote(g[0] * W, g[1] * H, g[2] * W, g[3] * H);
+}
+
+function minimiseNote(on) {
+  if (!noteDoc) return;
+  if (on) {
+    const A = $('area');
+    noteBubble.style.left = Math.max(4, Math.min(A.clientWidth - 60, notePanel.offsetLeft + notePanel.offsetWidth - 56)) + 'px';
+    noteBubble.style.top = Math.max(4, Math.min(A.clientHeight - 60, notePanel.offsetTop)) + 'px';
+  }
+  notePanel.hidden = on;
+  noteBubble.hidden = !on;
+  if (on) {
+    if (cur === noteDoc && mainDoc) focusDoc(mainDoc);
+  } else { noteDoc.pv.onResize(); noteDoc.pv.invalidate(); }
+}
+
+function refreshNoteBtns() {
+  if (!noteDoc) return;
+  nUndo.classList.toggle('dim', !noteDoc.undo.length);
+  nRedo.classList.toggle('dim', !noteDoc.redo.length);
+  noteTitle.textContent = '📝 ' + stripPdf(noteDoc.name) + ' ▾';
+}
+
+function syncNoteFocus() { notePanel.classList.toggle('focus', !!noteDoc && cur === noteDoc); }
+
+function focusDoc(d) {
+  if (!d || cur === d) return;
+  if (cur && cur.loaded) cur.pv.setSelection([]);
+  showItemBar(null);
+  cur = d;
+  syncNoteFocus();
+  refreshUndo(); pillActivity();
+}
+
+async function openNote(id) {
+  if (mainDoc && mainDoc.id === id) return toast('This note is already open full screen');
+  if (noteDoc && noteDoc.id === id) { minimiseNote(false); return; }
+  closeNote();
+  const tab = docs.find(d => d.id === id);
+  if (tab) closeDoc(tab, true);
+  const meta = await store.getDoc(id);
+  if (!meta) return toast('Note not found');
+  const d = new Doc(meta);
+  d.pv = new PdfView(d.host, callbacksFor(d));
+  d.pv.annots = d.annots; d.pv.wm = d.wm;
+  d.pv.setDarkUi(document.body.classList.contains('dark'));
+  d.pv.setNight(S.get('night'));
+  d.pv.layout = LAYOUT.CONTINUOUS;
+  d.pv.scribble = S.get('scribble');
+  applyToolPrefs(d.pv);
+  noteBody.append(d.host);
+  noteDoc = d;
+  notePanel.hidden = false; noteBubble.hidden = true;
+  restoreNoteGeom();
+  refreshNoteBtns();
+  try {
+    d.bytes = await store.getBytes(id);
+    await loadPdf(d, null);
+    d.loaded = true;
+    meta.opened = Date.now();
+    await store.putDoc(meta);
+    const p = meta.pos || [0, 0, 1];
+    if (p[0] > 0 || p[1] > 0) d.pv.restore(p[0], p[1], p[2]);
+    applyTool(d.pv);
+    focusDoc(d);
+    if (!localStorage.getItem('hintNote')) { localStorage.setItem('hintNote', 1); toast('Drag the note by its top bar · corner to resize · Pencil writes in whichever you touch', 5000); }
+  } catch (e) { closeNote(); fail(e); }
+}
+
+function closeNote() {
+  const d = noteDoc;
+  if (!d) return;
+  savePos(d);
+  flushPersist(d);
+  if (cur === d) { d.pv.setSelection([]); showItemBar(null); cur = mainDoc; }
+  noteDoc = null;
+  d.pv.destroy();
+  d.host.remove();
+  if (d.pdf) destroyPdf(d.pdf);
+  notePanel.hidden = true; noteBubble.hidden = true;
+  syncNoteFocus(); refreshUndo(); pillActivity();
+}
+
+async function addNotePage() {
+  const d = noteDoc;
+  if (!d || !d.loaded) return;
+  const paper = d.meta.paper || 'blank';
+  await runDocOp(d, 'Adding page…', async b => ops.merge(b, await ops.notePdf(paper, 1)), null, 'Page added');
+  d.pv.goToPage(d.pv.count - 1);
 }
 
 // ============================================================================ tool bars
@@ -728,9 +962,11 @@ function enterSelect() {
   toast('Drag over the page to select an area');
 }
 
+const livePvs = () => [...new Set([mainDoc, noteDoc, cur].filter(d => d && d.loaded).map(d => d.pv))];
+
 function exitModes() {
   activeTool = -1;
-  if (cur) cur.pv.setMode(MODE.VIEW);
+  for (const pv of livePvs()) pv.setMode(MODE.VIEW);
   showToolbar(0);
   showItemBar(null);
 }
@@ -741,7 +977,7 @@ function selectTool(t) {
   if (!cur) return;
   if (t === activeTool) { // tap again = deselect
     activeTool = -1;
-    cur.pv.setMode(MODE.VIEW);
+    for (const pv of livePvs()) pv.setMode(MODE.VIEW);
     refreshMarks();
     showItemBar(null);
     toast('Tool off — scroll & zoom freely');
@@ -752,15 +988,21 @@ function selectTool(t) {
 
 function activateTool(t) {
   activeTool = t; lastTool = t;
-  cur.pv.setTool(t);
-  cur.pv.setMode(MODE.DRAW);
-  cur.pv.color = t === T.HIGHLIGHT ? hlColor : penColor;
+  for (const pv of livePvs()) applyTool(pv);
   refreshMarks();
   if (t === TOOL.MOVE) toast('Tap an item to select · drag to move · corners resize');
   if (t === TOOL.LASSO) toast('Draw a loop around items · then drag inside to move, corners to resize');
   if (t === TOOL.ERASER) toast(S.get('eraserMode') === 'precise' ? 'Precision eraser — rub over just the part to remove (⚙ Options to change)' : 'Stroke eraser — touch a stroke to remove it (⚙ Options for precision mode)', 3000);
   else if (t === TOOL.LASER) toast(`Laser — marks ${S.get('laserMode') === 'blink' ? 'blink' : 'stay'} for ${S.get('laserDur')} s (⚙ Options)`, 3000);
   else if (cur.pv.penSeen && !isPick(t)) toast('Apple Pencil writes, finger scrolls');
+}
+
+function applyTool(pv) {
+  if (activeTool < 0 || toolbarKind !== 1) { pv.setMode(MODE.VIEW); return; }
+  pv.setTool(activeTool);
+  pv.setMode(MODE.DRAW);
+  pv.color = activeTool === T.HIGHLIGHT ? hlColor : penColor;
+  if (cur && pv !== cur.pv) pv.strokeW = cur.pv.strokeW;
 }
 
 function shapesMenu(b) {
@@ -848,7 +1090,7 @@ function stylePopup() {
         if (its.length) changedAnnots(cur, its, bef);
       } else {
         if (activeTool === T.HIGHLIGHT) hlColor = c; else penColor = c;
-        cur.pv.color = c;
+        for (const pv of livePvs()) pv.color = c;
       }
       refreshMarks(); d.close();
     } }));
@@ -856,7 +1098,7 @@ function stylePopup() {
   box.append(el('div', { class: 'lbl', text: sel.length ? 'Colour of selection' : 'Colour' }), sw, el('div', { class: 'lbl', text: 'Thickness' }));
   const th = el('div', { class: 'thick' });
   for (const w of [1, 2, 4, 8]) {
-    th.append(el('div', { class: cur.pv.strokeW === w ? 'on' : '', onclick: () => { cur.pv.strokeW = w; d.close(); } }, el('i', { style: { height: Math.max(1, w * 1.3) + 'px' } })));
+    th.append(el('div', { class: cur.pv.strokeW === w ? 'on' : '', onclick: () => { for (const pv of livePvs()) pv.strokeW = w; d.close(); } }, el('i', { style: { height: Math.max(1, w * 1.3) + 'px' } })));
   }
   box.append(th);
   const d = dialog({ title: 'Style', body: box, buttons: [{ label: 'Close' }] });
@@ -972,6 +1214,10 @@ function positionItemBar(r) {
   const bar = itemBarEl;
   if (!bar || !r) return;
   const A = $('area'), w = bar.offsetWidth, h = bar.offsetHeight, m = 8, gap = 18;
+  if (cur && cur.host) { // selection inside the floating note: shift from note to screen coordinates
+    const hr = cur.host.getBoundingClientRect(), ar = A.getBoundingClientRect(), ox = hr.left - ar.left, oy = hr.top - ar.top;
+    if (ox || oy) r = { l: r.l + ox, r: r.r + ox, t: r.t + oy, b: r.b + oy };
+  }
   let x = Math.max(m, Math.min(A.clientWidth - w - m, (r.l + r.r) / 2 - w / 2));
   let y = r.t - h - gap;
   if (y < m) y = r.b + gap;
@@ -1016,6 +1262,7 @@ function longPressMenu(x, y, hit, cx, cy) {
   menu([
     hit ? { label: '⬚ Move / resize this item', action: () => { enterEdit(TOOL.MOVE); cur.pv.setSelection([hit]); } } : null,
     { label: '✏️ Write & draw tools', action: () => enterEdit(isPick(lastTool) ? T.PEN : lastTool) },
+    { label: '📝 Notes', action: () => notesMenu(cx, cy) },
     { label: '⬚ Select / move items', action: () => enterEdit(TOOL.MOVE) },
     { label: '➰ Lasso select items', action: () => enterEdit(TOOL.LASSO) },
     { label: '✂️ Select area (Google, copy, share…)', action: enterSelect },
@@ -1041,16 +1288,19 @@ function viewMenu(x, y) {
 function setLayout(l) { S.set('layout', l); docs.forEach(d => d.pv.setLayoutMode(l)); }
 
 function mainMenu(x, y) {
+  if (mainDoc) focusDoc(mainDoc);
   if (!cur || !cur.loaded) return;
   const d = cur, cp = d.pv.currentPage();
   menu([
     { label: '👁 View…', action: () => viewMenu(x, y) },
     { label: '📂 Open in new tab…', action: pickPdfs },
     { label: '✏️ Write & draw tools', action: () => enterEdit(isPick(lastTool) ? T.PEN : lastTool) },
+    { label: '📝 Notes', action: () => notesMenu(x, y) },
     { label: '✂️ Select area', action: enterSelect },
     { label: '📄 Go to page…', action: goToDialog },
     { label: '📑 Bookmarks / outline', action: outlineDialog },
     { label: d.meta.pinned ? 'Remove from dock' : '📌 Keep in dock', action: async () => { d.meta.pinned = !d.meta.pinned; await store.putDoc(d.meta); toast(d.meta.pinned ? 'Kept in dock' : 'Removed from dock'); } },
+    d.meta.note ? { label: '＋ Add note page', action: () => runDocOp(d, 'Adding page…', async b => ops.merge(b, await ops.notePdf(d.meta.paper || 'blank', 1)), null, 'Page added').then(() => d.pv.goToPage(d.pv.count - 1)) } : null,
     { label: '🗂 Page tools…', action: () => pageToolsMenu(x, y) },
     { label: '💧 Watermark…', action: watermarkDialog },
     { label: '📝 Fill form', action: formDialog },
@@ -1502,16 +1752,20 @@ function keyboard(e) {
 function setup() {
   applyTheme();
   setupPill();
+  setupNotePanel();
   $('btnOpen').onclick = pickPdfs;
   $('btnImages').onclick = () => $('fileImg').click();
   $('btnSettings').onclick = settingsDialog;
   $('btnClear').onclick = async () => {
-    if (!await confirmBox('Clear history?', 'Removes all files from the library except docked ones.', 'Clear')) return;
-    for (const m of await store.listDocs()) if (!m.pinned && !docs.find(d => d.id === m.id)) await store.removeDoc(m.id);
+    if (!await confirmBox('Clear history?', 'Removes all PDFs from the library except docked ones. Your notes are kept.', 'Clear')) return;
+    for (const m of await store.listDocs()) if (!m.pinned && !m.note && !docs.find(d => d.id === m.id)) await store.removeDoc(m.id);
     renderHome();
   };
   $('btnHome').onclick = showHome;
-  $('btnSearch').onclick = searchDialog;
+  $('btnSearch').onclick = () => { if (mainDoc) focusDoc(mainDoc); searchDialog(); };
+  $('btnNote').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); notesMenu(r.right - 240, r.bottom + 4); };
+  $('btnNewNote').onclick = newNoteFullScreen;
+  $('btnNewNote2').onclick = newNoteFullScreen;
   $('btnMenu').onclick = (e) => { const r = e.currentTarget.getBoundingClientRect(); mainMenu(r.right - 240, r.bottom + 4); };
   $('filePdf').onchange = async (e) => { for (const f of [...e.target.files]) await openFile(f); e.target.value = ''; };
   $('fileImg').onchange = async (e) => {
@@ -1527,7 +1781,7 @@ function setup() {
   };
   $('fileInsert').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f && cur) insertImageFile(f); };
   document.addEventListener('keydown', keyboard);
-  addEventListener('resize', () => { placePill(); if (toolbarKind) showToolbar(toolbarKind); if (cur) showItemBar(cur.pv.getSelection()); });
+  addEventListener('resize', () => { placePill(); if (noteDoc && !notePanel.hidden) restoreNoteGeom(); if (toolbarKind) showToolbar(toolbarKind); if (cur) showItemBar(cur.pv.getSelection()); });
 
   // drag & drop PDFs anywhere (Mac)
   addEventListener('dragover', e => e.preventDefault());
@@ -1549,4 +1803,4 @@ function setup() {
 }
 
 setup();
-window.__app = { docs: () => docs, cur: () => cur, openFile, save, flatBytes, store, ops, T, TOOL, MODE, enterEdit, addAnnots, Annot, doUndo, doRedo, runDocOp, setLayout };
+window.__app = { docs: () => docs, cur: () => cur, mainDoc: () => mainDoc, noteDoc: () => noteDoc, openNote, closeNote, addNotePage, minimiseNote, openFile, save, flatBytes, store, ops, T, TOOL, MODE, enterEdit, addAnnots, Annot, doUndo, doRedo, runDocOp, setLayout };

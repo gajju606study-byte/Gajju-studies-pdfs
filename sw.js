@@ -1,5 +1,5 @@
 // Offline support: caches the whole app on first visit, then serves it without network.
-const CACHE = 'gajju-pdf-11dac7bc14';
+const CACHE = 'gajju-pdf-444951a426';
 const FILES = [
 "./",
 "CGATS001Compat-v2-micro.icc",

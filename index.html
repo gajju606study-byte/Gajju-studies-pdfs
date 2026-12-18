@@ -28,7 +28,10 @@
   <div class="home-actions">
     <button class="big-btn" id="btnOpen">📂 Open PDF</button>
     <button class="big-btn" id="btnImages">🖼 Images → PDF</button>
+    <button class="big-btn" id="btnNewNote2">📝 New note</button>
   </div>
+  <div class="section-head"><span>Notes</span><button class="link-btn" id="btnNewNote">＋ New note</button></div>
+  <div id="notes"></div>
   <div class="section-head"><span>Recent</span><button class="link-btn" id="btnClear">Clear</button></div>
   <div id="recent"></div>
   <div id="empty" class="empty" hidden>No files yet.<br>Tap “Open PDF”, or drop a PDF here.<br><br>
@@ -47,6 +50,7 @@
     <div id="topbar">
       <button class="icon-btn" id="btnHome" title="Home">‹</button>
       <div id="title"></div>
+      <button class="icon-btn" id="btnNote" title="Notes">📝</button>
       <button class="icon-btn" id="btnSearch" title="Search (⌘F)">🔍</button>
       <button class="icon-btn" id="btnMenu" title="Menu">⋮</button>
     </div>

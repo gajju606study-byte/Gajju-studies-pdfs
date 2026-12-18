@@ -423,3 +423,22 @@ export async function imagesToPdf(files) {
   if (!doc.getPageCount()) throw new Error('No readable images');
   return save(doc);
 }
+
+/** A blank notebook page (A4) with optional ruling, drawn into the PDF itself so it prints and exports. */
+export async function notePdf(paper = 'blank', pages = 1) {
+  const P = L(), doc = await P.PDFDocument.create(), W = 595.28, H = 841.89;
+  const line = P.rgb(0.70, 0.82, 0.93), margin = P.rgb(0.95, 0.62, 0.62);
+  for (let k = 0; k < pages; k++) {
+    const pg = doc.addPage([W, H]);
+    if (paper === 'lined') {
+      for (let y = H - 90; y > 30; y -= 26) pg.drawLine({ start: { x: 0, y }, end: { x: W, y }, thickness: 0.6, color: line });
+      pg.drawLine({ start: { x: 64, y: 0 }, end: { x: 64, y: H }, thickness: 0.8, color: margin });
+    } else if (paper === 'grid') {
+      for (let y = H - 20; y > 0; y -= 20) pg.drawLine({ start: { x: 0, y }, end: { x: W, y }, thickness: 0.4, color: line });
+      for (let x = 20; x < W; x += 20) pg.drawLine({ start: { x, y: 0 }, end: { x, y: H }, thickness: 0.4, color: line });
+    } else if (paper === 'dots') {
+      for (let y = H - 20; y > 0; y -= 20) for (let x = 20; x < W; x += 20) pg.drawCircle({ x, y, size: 0.9, color: P.rgb(0.62, 0.68, 0.76) });
+    }
+  }
+  return save(doc);
+}

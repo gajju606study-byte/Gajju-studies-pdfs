@@ -15,6 +15,11 @@ const PIXEL_BUDGET = IS_IOS ? 26e6 : 70e6; // canvas memory is tight on iPad Saf
 
 function freeCanvas(c) { if (c) { c.width = 0; c.height = 0; } }
 
+// Pencil state shared by every view on screen (PDF + floating note), so a palm resting on one
+// surface is rejected while the Pencil writes on the other.
+const PEN = { down: new Set(), upAt: 0 };
+const VIEWS = new Set();
+
 export class PdfView {
   /** cb: callbacks object (see app.js) */
   constructor(host, cb) {
@@ -68,11 +73,14 @@ export class PdfView {
     this.raf = 0;
 
     this.bindInput();
+    VIEWS.add(this);
     this.ro = new ResizeObserver(() => this.onResize());
     this.ro.observe(host);
   }
 
   destroy() {
+    VIEWS.delete(this);
+    for (const [id, q] of this.pointers) if (q.type === 'pen') PEN.down.delete(id);
     this.ro.disconnect();
     this.trim();
     this.canvas.remove();
@@ -635,7 +643,23 @@ export class PdfView {
     this.clamp(); this.invalidate();
   }
 
-  penDown() { for (const p of this.pointers.values()) if (p.type === 'pen') return true; return false; }
+  penDown() { return PEN.down.size > 0; }
+
+  /** The Pencil just landed (here or on another view): resting hand contacts are palms. */
+  dropTouches() {
+    for (const [id, p] of [...this.pointers]) {
+      if (p.type !== 'touch') continue;
+      this.ignored.add(id);
+      this.pointers.delete(id);
+    }
+    if (this.pinch) { this.pinch = null; }
+    if (this.gesture && this.gesture.type === 'touch') {
+      // undo any nudge a resting hand gave the page just before the Pencil landed
+      const g0 = this.gesture;
+      if (g0.kind === 'pan' && performance.now() - g0.t0 < 3000 && this.zoom === g0.zoom0) { this.sx = g0.sx0; this.sy = g0.sy0; this.clamp(); this.invalidate(); }
+      this.cancelGesture();
+    }
+  }
 
   onDown(e) {
     e.preventDefault();
@@ -645,21 +669,11 @@ export class PdfView {
     // and a palm that was already resting is dropped the moment the Pencil lands.
     // A touch that lands while the Pencil is down (or within 250 ms of lifting it between words) is the palm.
     // Fingers are never rejected by contact size: iPadOS reports ordinary fingertips as ~40-60 px wide.
-    if (e.pointerType === 'touch' && (this.penDown() || performance.now() - (this.penUpAt || 0) < 250)) { this.ignored.add(e.pointerId); return; }
+    if (e.pointerType === 'touch' && (this.penDown() || performance.now() - PEN.upAt < 250)) { this.ignored.add(e.pointerId); return; }
     if (e.pointerType === 'pen') {
       this.penSeen = true;
-      for (const [id, p] of [...this.pointers]) {
-        if (p.type !== 'touch') continue;
-        this.ignored.add(id);
-        this.pointers.delete(id);
-      }
-      if (this.pinch) { this.pinch = null; }
-      if (this.gesture && this.gesture.type === 'touch') {
-        // undo any nudge a resting hand gave the page just before the Pencil landed
-        const g0 = this.gesture;
-        if (g0.kind === 'pan' && performance.now() - g0.t0 < 3000 && this.zoom === g0.zoom0) { this.sx = g0.sx0; this.sy = g0.sy0; this.clamp(); this.invalidate(); }
-        this.cancelGesture();
-      }
+      PEN.down.add(e.pointerId);
+      for (const v of VIEWS) { v.penSeen = true; v.dropTouches(); }
     }
     try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
     this.stopAnim();
@@ -748,7 +762,7 @@ export class PdfView {
   onUp(e, cancel) {
     if (this.ignored.has(e.pointerId)) { this.ignored.delete(e.pointerId); return; }
     if (!this.pointers.has(e.pointerId)) return;
-    if (this.pointers.get(e.pointerId).type === 'pen') this.penUpAt = performance.now();
+    if (this.pointers.get(e.pointerId).type === 'pen') { PEN.down.delete(e.pointerId); PEN.upAt = performance.now(); }
     this.pointers.delete(e.pointerId);
     clearTimeout(this.lpTimer);
     if (this.pinch) {

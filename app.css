@@ -130,3 +130,21 @@ input, select, textarea { font: inherit; color: var(--fg); background: var(--car
   html, body { overflow: visible; height: auto; background: #fff; }
 }
 .wetcanvas { position: absolute; left: 0; top: 0; pointer-events: none; }
+
+/* ------------------------------------------------------------ notes */
+#notes { display: flex; gap: 10px; overflow-x: auto; padding: 4px 2px 8px; flex: none; -webkit-overflow-scrolling: touch; }
+.ncard { flex: none; width: 128px; padding: 10px 12px; border-radius: 14px; background: var(--card); border: 1px solid var(--line); cursor: pointer; }
+.ncard .ni { font-size: 22px; }
+.ncard .nn { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ncard .ns { font-size: 12px; color: var(--muted); }
+.ncard.new { display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--accent); border: 1.5px dashed var(--accent); font-size: 22px; }
+.notepanel { position: absolute; z-index: 12; background: var(--card); border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.35); display: flex; flex-direction: column; overflow: hidden; border: 2px solid var(--line); }
+.notepanel.focus { border-color: var(--accent); }
+.nphead { flex: none; display: flex; align-items: center; height: 42px; background: var(--bar); border-bottom: 1px solid var(--line); touch-action: none; cursor: move; }
+.nphead .nt { flex: 1; min-width: 0; padding: 0 10px; font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.nphead button { flex: none; border: 0; background: none; width: 38px; height: 40px; font-size: 19px; border-radius: 8px; }
+.nphead button.dim { opacity: .35; }
+.npbody { position: relative; flex: 1; min-height: 0; }
+.npgrip { position: absolute; right: 0; bottom: 0; width: 30px; height: 30px; z-index: 3; touch-action: none; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 55%, var(--muted) 55%, var(--muted) 62%, transparent 62%, transparent 72%, var(--muted) 72%, var(--muted) 79%, transparent 79%); opacity: .7; }
+.notebubble { position: absolute; z-index: 12; width: 52px; height: 52px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 24px; display: grid; place-items: center; box-shadow: 0 4px 14px rgba(0,0,0,.35); touch-action: none; cursor: pointer; }
