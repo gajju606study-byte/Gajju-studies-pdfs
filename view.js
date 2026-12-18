@@ -1,10 +1,10 @@
 // PDF page view on a <canvas>: continuous / single / two-page layouts, flicker-free zoom
 // (fixed base image per page + sharp "detail" patch of the visible area), finger / mouse /
 // trackpad / Apple Pencil input, drawing tools, select & lasso move/resize, area selection.
-import { Annot, T } from './annot.js';
+import { Annot, T, distTo, eraseSplit } from './annot.js';
 
 export const MODE = { VIEW: 0, DRAW: 1, SELECT: 2 };
-export const TOOL = { ERASER: 100, TEXT: 101, MOVE: 102, LASSO: 103 };
+export const TOOL = { ERASER: 100, TEXT: 101, MOVE: 102, LASSO: 103, LASER: 104 };
 export const SEL = { RECT: 0, FREE: 1, OVAL: 2 };
 export const LAYOUT = { CONTINUOUS: 0, SINGLE: 1, TWO: 2 };
 export const MAX_ZOOM = 20;
@@ -24,6 +24,19 @@ export class PdfView {
     this.canvas.className = 'pdfcanvas';
     host.appendChild(this.canvas);
     this.ctx = this.canvas.getContext('2d');
+    // "wet ink" layer: the stroke being written, laser and eraser cursor are drawn here,
+    // so the page underneath is never redrawn while the Pencil moves (no lag, no flicker).
+    this.wet = document.createElement('canvas');
+    this.wet.className = 'wetcanvas';
+    host.appendChild(this.wet);
+    this.wctx = this.wet.getContext('2d', { desynchronized: true }) || this.wet.getContext('2d');
+    this.wetRaf = 0;
+    this.predicted = [];
+    this.ignored = new Set();          // palm / finger pointers rejected while the Pencil is down
+    this.eraserMode = 'stroke';        // 'stroke' | 'precise'
+    this.eraserSize = 14;              // screen px radius for the precision eraser
+    this.laser = []; this.laserTip = null; this.laserFade = true; this.laserDur = 3.5;
+    this.cursor = null;
     this.dpr = Math.max(1, window.devicePixelRatio || 1);
     this.W = 0; this.H = 0;
 
@@ -106,7 +119,7 @@ export class PdfView {
 
   setNight(n) {
     this.night = n;
-    this.canvas.style.filter = n ? 'invert(1) hue-rotate(180deg)' : '';
+    this.canvas.style.filter = this.wet.style.filter = n ? 'invert(1) hue-rotate(180deg)' : '';
     this.invalidate();
   }
 
@@ -114,6 +127,7 @@ export class PdfView {
 
   setMode(m) {
     this.mode = m; this.drawing = null;
+    if (!(m === MODE.DRAW && this.tool === TOOL.LASER)) this.clearLaser();
     if (m !== MODE.SELECT) this.clearArea();
     if (m !== MODE.DRAW || !this.isPick()) this.setSelection([]);
     this.invalidate();
@@ -121,6 +135,7 @@ export class PdfView {
 
   setTool(t) {
     this.tool = t;
+    if (t !== TOOL.LASER) this.clearLaser();
     if (!this.isPick()) this.setSelection([]);
     this.invalidate();
   }
@@ -130,7 +145,7 @@ export class PdfView {
   isPaged() { return this.layout !== LAYOUT.CONTINUOUS; }
   cells() { return this.layout === LAYOUT.TWO ? Math.ceil(this.count / 2) : this.count; }
   isPick() { return this.tool === TOOL.MOVE || this.tool === TOOL.LASSO; }
-  isTapTool() { return this.mode === MODE.DRAW && (this.tool === TOOL.TEXT || this.tool === TOOL.ERASER); }
+  isTapTool() { return this.mode === MODE.DRAW && this.tool === TOOL.TEXT; }
 
   // ================================================================ geometry
 
@@ -146,6 +161,8 @@ export class PdfView {
     this.canvas.height = Math.round(H * this.dpr);
     this.canvas.style.width = W + 'px';
     this.canvas.style.height = H + 'px';
+    this.wet.width = this.canvas.width; this.wet.height = this.canvas.height;
+    this.wet.style.width = W + 'px'; this.wet.style.height = H + 'px';
     for (const v of this.details.values()) freeCanvas(v.c);
     this.details.clear();
     this.relayout();
@@ -491,6 +508,7 @@ export class PdfView {
         this.detailTimer = setTimeout(() => this.requestDetails(), 140);
       }
     }
+    this.drawWet();
     this.lastPos = this.getPosition();
     const cp = this.currentPage();
     if (cp !== this.reported) { this.reported = cp; this.cb.onPageChanged && this.cb.onPageChanged(cp, this.count); }
@@ -516,7 +534,6 @@ export class PdfView {
       if (this.wm) this.wm.draw(ctx, this.pw[i], this.ph[i]);
       const repaint = () => this.invalidate();
       for (const a of this.annots) if (a.page === i) a.draw(ctx, repaint);
-      if (this.drawing && this.drawing.page === i) this.drawing.draw(ctx, repaint);
       ctx.restore();
       if (requestRenders) this.ensureBase(i);
     }
@@ -566,6 +583,11 @@ export class PdfView {
     c.addEventListener('pointerup', e => this.onUp(e));
     c.addEventListener('pointercancel', e => this.onUp(e, true));
     c.addEventListener('wheel', e => this.onWheel(e), { passive: false });
+    // iOS: stop Safari's own scroll / magnifier / double-tap zoom from interfering with the Pencil
+    const stop = (e) => { if (e.cancelable) e.preventDefault(); };
+    c.addEventListener('touchstart', stop, { passive: false });
+    c.addEventListener('touchmove', stop, { passive: false });
+    c.addEventListener('touchend', stop, { passive: false });
     c.addEventListener('contextmenu', e => {
       e.preventDefault();
       const p = this.local(e);
@@ -610,13 +632,34 @@ export class PdfView {
     this.clamp(); this.invalidate();
   }
 
+  penDown() { for (const p of this.pointers.values()) if (p.type === 'pen') return true; return false; }
+
   onDown(e) {
     e.preventDefault();
+    const [x, y] = this.local(e);
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    // ---- palm rejection: while the Pencil is on the glass, every finger/palm contact is ignored,
+    // and a palm that was already resting is dropped the moment the Pencil lands.
+    if (e.pointerType === 'touch' && this.penDown()) { this.ignored.add(e.pointerId); return; }
+    // a broad contact (side of the hand) is a palm, not a finger, once a Pencil has been used
+    if (e.pointerType === 'touch' && this.penSeen && Math.max(e.width || 0, e.height || 0) > 44) { this.ignored.add(e.pointerId); return; }
+    if (e.pointerType === 'pen') {
+      this.penSeen = true;
+      for (const [id, p] of [...this.pointers]) {
+        if (p.type !== 'touch') continue;
+        this.ignored.add(id);
+        this.pointers.delete(id);
+      }
+      if (this.pinch) { this.pinch = null; }
+      if (this.gesture && this.gesture.type === 'touch') {
+        // undo any nudge a resting hand gave the page just before the Pencil landed
+        const g0 = this.gesture;
+        if (g0.kind === 'pan' && performance.now() - g0.t0 < 1500 && this.zoom === g0.zoom0) { this.sx = g0.sx0; this.sy = g0.sy0; this.clamp(); this.invalidate(); }
+        this.cancelGesture();
+      }
+    }
     try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
     this.stopAnim();
-    const [x, y] = this.local(e);
-    if (e.pointerType === 'pen') this.penSeen = true;
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
     this.pointers.set(e.pointerId, { x, y, type: e.pointerType });
     this.cb.onUserActivity && this.cb.onUserActivity();
 
@@ -625,8 +668,12 @@ export class PdfView {
 
     // With an Apple Pencil in use, fingers scroll and the Pencil writes.
     const fingerPans = this.penSeen && e.pointerType === 'touch' && this.mode !== MODE.VIEW;
-    const g = { id: e.pointerId, x0: x, y0: y, x, y, t0: performance.now(), moved: false, samples: [[performance.now(), x, y]] };
-    if (this.mode === MODE.VIEW || fingerPans || this.isTapTool()) {
+    const g = { id: e.pointerId, type: e.pointerType, x0: x, y0: y, x, y, t0: performance.now(), moved: false, samples: [[performance.now(), x, y]], sx0: this.sx, sy0: this.sy, zoom0: this.zoom };
+    const barrelEraser = e.pointerType === 'pen' && (e.buttons & 32); // Surface-style pen eraser end
+    if (barrelEraser && this.mode !== MODE.SELECT) {
+      g.kind = 'erase';
+      this.eraseDown(x, y);
+    } else if (this.mode === MODE.VIEW || fingerPans || this.isTapTool()) {
       g.kind = 'pan';
       if (this.mode === MODE.VIEW) {
         clearTimeout(this.lpTimer);
@@ -646,14 +693,21 @@ export class PdfView {
       g.kind = 'pick';
       this.pickDown(x, y);
       if (this.dragMode === 3) g.kind = 'pan';
+    } else if (this.tool === TOOL.ERASER) {
+      g.kind = 'erase';
+      this.eraseDown(x, y);
+    } else if (this.tool === TOOL.LASER) {
+      g.kind = 'laser';
+      this.laserDown(x, y);
     } else {
       g.kind = 'draw';
-      this.drawDown(x, y);
+      this.drawDown(x, y, e);
     }
     this.gesture = g;
   }
 
   onMove(e) {
+    if (this.ignored.has(e.pointerId)) return;
     const p = this.pointers.get(e.pointerId);
     if (!p) return;
     const [x, y] = this.local(e);
@@ -673,15 +727,23 @@ export class PdfView {
       case 'area': this.areaMove(x, y); break;
       case 'pick': this.pickMove(x, y); break;
       case 'draw': {
-        // use coalesced points for smooth ink
-        const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-        for (const ev of evs) { const q = this.local(ev); this.drawMove(q[0], q[1]); }
+        // every hardware sample (up to 240 Hz on Apple Pencil), not just one per frame
+        let evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+        if (!evs.length) evs = [e];
+        for (const ev of evs) { const q = this.local(ev); this.drawMove(q[0], q[1], ev); }
+        // where the Pencil is about to be (shown only on the wet layer, replaced next frame)
+        this.predicted = [];
+        if (e.getPredictedEvents) for (const ev of e.getPredictedEvents()) this.predicted.push(this.local(ev));
+        this.invalidateWet();
         break;
       }
+      case 'erase': this.eraseMove(x, y); break;
+      case 'laser': this.laserMove(x, y); break;
     }
   }
 
   onUp(e, cancel) {
+    if (this.ignored.has(e.pointerId)) { this.ignored.delete(e.pointerId); return; }
     if (!this.pointers.has(e.pointerId)) return;
     this.pointers.delete(e.pointerId);
     clearTimeout(this.lpTimer);
@@ -708,7 +770,10 @@ export class PdfView {
       }
       case 'area': this.areaUp(x, y); break;
       case 'pick': this.pickUp(); break;
-      case 'draw': cancel ? (this.drawing = null, this.invalidate()) : this.drawUp(); break;
+      // iPadOS sometimes cancels a Pencil stroke mid-way (palm, edge gesture): keep what was written
+      case 'draw': this.drawUp(); break;
+      case 'erase': this.eraseUp(); break;
+      case 'laser': this.laserUp(); break;
     }
   }
 
@@ -716,7 +781,9 @@ export class PdfView {
     const g = this.gesture;
     clearTimeout(this.lpTimer);
     if (g) {
-      if (g.kind === 'draw') this.drawing = null;
+      if (g.kind === 'draw') { if (g.type === 'pen') this.drawUp(); else { this.drawing = null; this.invalidateWet(); } }
+      if (g.kind === 'erase') this.eraseUp();
+      if (g.kind === 'laser') this.laserUp();
       if (g.kind === 'area' && this.area && !this.area.done) this.clearArea();
       if (g.kind === 'pick') {
         if (this.dragMode === 1 || this.dragMode === 2) this.finishDrag();
@@ -772,30 +839,64 @@ export class PdfView {
 
   // ---------------------------------------------------------------- drawing
 
-  drawDown(x, y) {
+  /** Pen pressure: real Apple Pencil pressure, or a gentle speed-based taper for finger / mouse. */
+  pressureOf(ev, x, y) {
+    if (ev && ev.pointerType === 'pen' && ev.pressure > 0) return Math.min(1, ev.pressure);
+    const now = performance.now(), last = this.lastPt;
+    if (!last) return 0.5;
+    const v = Math.hypot(x - last[0], y - last[1]) / Math.max(1, now - last[2]); // px per ms
+    return Math.max(0.3, Math.min(0.62, 0.62 - v * 0.08));
+  }
+
+  drawDown(x, y, ev) {
     const p = this.pageAtScreen(x, y);
     if (p < 0) return;
     const [qx, qy] = this.toPage(p, x, y);
     const a = new Annot(this.tool === T.WHITEOUT ? T.RECT : this.tool, p);
     a.color = this.tool === T.WHITEOUT ? '#9e9e9e' : this.color;
     a.width = this.tool === T.HIGHLIGHT ? this.strokeW * 6 : this.strokeW;
-    a.add(qx, qy); a.add(qx, qy);
+    this.realPressure = !!(ev && ev.pointerType === 'pen' && ev.pressure > 0);
+    this.lastPt = [x, y, performance.now()];
+    if (a.type === T.PEN) {
+      a.pr = [];
+      const pr = this.pressureOf(ev, x, y);
+      this.prSmooth = pr;
+      a.add(qx, qy, pr); a.add(qx, qy, pr);
+    } else { a.add(qx, qy); a.add(qx, qy); }
     this.drawing = a;
-    this.invalidate();
+    this.predicted = [];
+    this.invalidateWet();
   }
 
-  drawMove(x, y) {
+  drawMove(x, y, ev) {
     const a = this.drawing;
     if (!a) return;
     const [qx, qy] = this.toPage(a.page, x, y);
-    if (a.isTwoPoint()) a.setEnd(qx, qy); else a.add(qx, qy);
-    this.invalidate();
+    if (a.isTwoPoint()) { a.setEnd(qx, qy); this.invalidateWet(); return; }
+    const last = this.lastPt;
+    // ignore sub-pixel jitter but never drop real movement
+    if (last && Math.hypot(x - last[0], y - last[1]) < 0.5) return;
+    if (a.type === T.PEN) {
+      const raw = this.pressureOf(ev, x, y);
+      this.prSmooth = this.prSmooth * 0.45 + raw * 0.55; // light smoothing of pressure only, never of position
+      if (a.pts.length === 4 && a.pts[0] === a.pts[2] && a.pts[1] === a.pts[3]) { a.pts.length = 2; a.pr.length = 1; }
+      a.add(qx, qy, this.prSmooth);
+    } else a.add(qx, qy);
+    this.lastPt = [x, y, performance.now()];
   }
 
   drawUp() {
     let a = this.drawing;
     this.drawing = null;
-    if (!a) return;
+    this.predicted = [];
+    this.lastPt = null;
+    if (!a) { this.invalidateWet(); return; }
+    if (a.type === T.PEN && !this.realPressure && a.pr && a.pr.length > 6) {
+      // natural taper at both ends for finger / mouse writing
+      const n = a.pr.length, k = [0.55, 0.7, 0.85];
+      for (let i = 0; i < 3; i++) { a.pr[i] *= k[i]; a.pr[n - 1 - i] *= k[i]; }
+      a.invalidate();
+    }
     if (this.tool === T.WHITEOUT && a.pts.length >= 4) {
       const [x0, y0, x1, y1] = a.pts, l = Math.min(x0, x1), t = Math.min(y0, y1), r = Math.max(x0, x1), b = Math.max(y0, y1);
       const w = new Annot(T.WHITEOUT, a.page);
@@ -807,6 +908,171 @@ export class PdfView {
       this.cb.onAnnotFinished(a);
     }
     this.invalidate();
+  }
+
+  // ---------------------------------------------------------------- wet layer (live stroke, laser, eraser cursor)
+
+  invalidateWet() {
+    if (this.wetRaf) return;
+    this.wetRaf = requestAnimationFrame(() => { this.wetRaf = 0; this.drawWet(); });
+  }
+
+  drawWet() {
+    const ctx = this.wctx, d = this.dpr;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.wet.width, this.wet.height);
+    if (!this.count || !this.W) return;
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+    const s = this.scale();
+    const a = this.drawing;
+    if (a) {
+      const l = this.left(a.page, s), t = this.top(a.page, s);
+      ctx.save();
+      ctx.translate(l, t); ctx.scale(s, s);
+      if (this.predicted.length && a.type === T.PEN) {
+        const tmp = a.copy();
+        const last = tmp.pr[tmp.pr.length - 1];
+        for (const [px, py] of this.predicted) { const [qx, qy] = this.toPage(a.page, px, py); tmp.add(qx, qy, last); }
+        tmp.draw(ctx);
+      } else a.draw(ctx);
+      ctx.restore();
+    }
+    // laser trails (page coordinates, so they stay on the content while scrolling)
+    if (this.laser.length) {
+      const now = performance.now();
+      let animating = false;
+      this.laser = this.laser.filter(L => {
+        let alpha = 1;
+        if (this.laserFade && L.end) {
+          const age = (now - L.end) / 1000;
+          if (age > this.laserDur) alpha = 1 - (age - this.laserDur) / 0.5;
+          if (alpha <= 0) return false;
+          animating = true;
+        }
+        const pl = this.left(L.page, s), pt = this.top(L.page, s), p = L.pts;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.lineCap = ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(pl + p[0] * s, pt + p[1] * s);
+        for (let i = 2; i + 1 < p.length; i += 2) ctx.lineTo(pl + p[i] * s, pt + p[i + 1] * s);
+        if (p.length === 2) ctx.lineTo(pl + p[0] * s + 0.1, pt + p[1] * s);
+        ctx.shadowColor = 'rgba(255,0,0,0.95)'; ctx.shadowBlur = 14;
+        ctx.strokeStyle = 'rgba(255,40,40,0.95)'; ctx.lineWidth = 5; ctx.stroke();
+        ctx.shadowBlur = 0; ctx.strokeStyle = 'rgba(255,225,225,0.95)'; ctx.lineWidth = 1.6; ctx.stroke();
+        ctx.restore();
+        return true;
+      });
+      if (animating || this.laserTip) this.invalidateWet();
+    }
+    if (this.laserTip) {
+      const [x, y] = this.laserTip;
+      ctx.save();
+      ctx.shadowColor = 'rgba(255,0,0,1)'; ctx.shadowBlur = 18;
+      ctx.fillStyle = '#ff2020';
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0; ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    if (this.cursor) {
+      const { x, y, r } = this.cursor;
+      ctx.save();
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // ---------------------------------------------------------------- eraser (stroke / precision)
+
+  eraserRadius() { return this.eraserMode === 'precise' ? this.eraserSize : 10; }
+
+  eraseDown(x, y) {
+    this.eraseBefore = this.annots.slice();
+    this.eraseChanged = false;
+    this.erasePage = this.pageAtScreen(x, y);
+    this.lastErase = [x, y];
+    this.eraseAlong(x, y, x, y);
+  }
+
+  eraseMove(x, y) {
+    const [x0, y0] = this.lastErase;
+    this.eraseAlong(x0, y0, x, y);
+    this.lastErase = [x, y];
+  }
+
+  eraseAlong(x0, y0, x1, y1) {
+    const R = this.eraserRadius();
+    this.cursor = { x: x1, y: y1, r: R };
+    const p = this.pageAtScreen(x1, y1);
+    if (p >= 0) {
+      const s = this.scale(), r = R / s;
+      // sample the eraser's path so fast swipes never skip over thin strokes
+      const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / Math.max(2, R / 2)));
+      const path = [];
+      for (let k = 0; k <= steps; k++) path.push(...this.toPage(p, x0 + (x1 - x0) * k / steps, y0 + (y1 - y0) * k / steps));
+      if (this.eraserMode === 'precise') {
+        for (let i = this.annots.length - 1; i >= 0; i--) {
+          const a = this.annots[i];
+          if (a.page !== p) continue;
+          const pieces = eraseSplit(a, path, r);
+          if (pieces === null) continue;
+          this.annots.splice(i, 1, ...pieces);
+          this.eraseChanged = true;
+        }
+      } else {
+        for (let i = this.annots.length - 1; i >= 0; i--) {
+          const a = this.annots[i];
+          if (a.page !== p) continue;
+          let hit = false;
+          for (let k = 0; k < path.length && !hit; k += 2) hit = distTo(a, path[k], path[k + 1]) <= r;
+          if (hit) { this.annots.splice(i, 1); this.eraseChanged = true; }
+        }
+      }
+      if (this.eraseChanged) this.invalidate();
+    }
+    this.invalidateWet();
+  }
+
+  eraseUp() {
+    this.cursor = null;
+    this.invalidateWet();
+    if (this.eraseChanged && this.cb.onEraseDone) this.cb.onEraseDone(this.eraseBefore, this.annots.slice());
+    this.eraseChanged = false;
+    this.eraseBefore = null;
+  }
+
+  // ---------------------------------------------------------------- laser pointer
+
+  laserDown(x, y) {
+    const p = this.pageAtScreen(x, y);
+    if (p < 0) return;
+    this.laserCur = { page: p, pts: this.toPage(p, x, y), end: null };
+    this.laser.push(this.laserCur);
+    this.laserTip = [x, y];
+    this.invalidateWet();
+  }
+
+  laserMove(x, y) {
+    const L = this.laserCur;
+    if (!L) return;
+    L.pts.push(...this.toPage(L.page, x, y));
+    this.laserTip = [x, y];
+    this.invalidateWet();
+  }
+
+  laserUp() {
+    if (this.laserCur) this.laserCur.end = performance.now();
+    this.laserCur = null;
+    this.laserTip = null;
+    this.invalidateWet();
+  }
+
+  clearLaser() {
+    this.laser = []; this.laserCur = null; this.laserTip = null;
+    if (this.wctx) this.invalidateWet();
   }
 
   // ---------------------------------------------------------------- select / lasso / move / resize

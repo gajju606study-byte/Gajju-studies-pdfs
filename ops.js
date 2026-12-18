@@ -94,7 +94,19 @@ export async function flatten(bytes, annots, wm) {
       const p = a.pts;
       ops.push(P.pushGraphicsState());
       switch (a.type) {
-        case T.PEN: case T.HIGHLIGHT: {
+        case T.PEN: {
+          // same filled, pressure-sensitive outline as on screen
+          ops.push(P.setFillingRgbColor(...hexRgb(a.color)));
+          for (const poly of a.outline()) {
+            if (poly.length < 6) continue;
+            ops.push(P.moveTo(poly[0], poly[1]));
+            for (let k = 2; k + 1 < poly.length; k += 2) ops.push(P.lineTo(poly[k], poly[k + 1]));
+            ops.push(P.closePath());
+          }
+          ops.push(P.fill());
+          break;
+        }
+        case T.HIGHLIGHT: {
           if (a.type === T.HIGHLIGHT) {
             const gs = doc.context.obj({ Type: 'ExtGState', CA: 0.35, ca: 0.35, BM: 'Multiply' });
             ops.push(P.setGraphicsState(page.node.newExtGState('GS', gs)));

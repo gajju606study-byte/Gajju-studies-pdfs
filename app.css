@@ -129,3 +129,4 @@ input, select, textarea { font: inherit; color: var(--fg); background: var(--car
   #print img { width: 100%; page-break-after: always; display: block; }
   html, body { overflow: visible; height: auto; background: #fff; }
 }
+.wetcanvas { position: absolute; left: 0; top: 0; pointer-events: none; }

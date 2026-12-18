@@ -293,6 +293,7 @@ async function openDoc(id) {
   d.pv.setNight(S.get('night'));
   d.pv.layout = S.get('layout');
   d.pv.scribble = S.get('scribble');
+  applyToolPrefs(d.pv);
   $('area').prepend(d.host);
   docs.push(d);
   showViewer();
@@ -347,6 +348,10 @@ function callbacksFor(d) {
     onLongPress: (x, y, hit, cx, cy) => { if (d === cur) longPressMenu(x, y, hit, cx, cy); },
     onAnnotFinished: (a) => addAnnots(d, [a]),
     onEraseAt: (p, x, y) => eraseAt(d, p, x, y),
+    onEraseDone: (before, after) => {
+      const set = (list) => { d.annots.length = 0; d.annots.push(...list); d.pv.setSelection([]); d.pv.invalidate(); };
+      push(d, { undo: () => set(before), redo: () => set(after) });
+    },
     onTextAt: (p, x, y) => textDialog(d, p, x, y),
     onAreaDone: () => showAreaActions(true),
     onAreaCleared: () => showAreaActions(false),
@@ -664,6 +669,7 @@ function showToolbar(kind) {
     toolBtns.set(TOOL.TEXT, tbBtn(bar, 'T', 'Text', () => selectTool(TOOL.TEXT)));
     toolBtns.set('shapes', tbBtn(bar, shapeIcon(lastShape), 'Shapes', (b) => shapesMenu(b)));
     toolBtns.set(TOOL.ERASER, tbBtn(bar, '🧽', 'Eraser', () => selectTool(TOOL.ERASER)));
+    toolBtns.set(TOOL.LASER, tbBtn(bar, '🔴', 'Laser', () => selectTool(TOOL.LASER)));
     tbBtn(bar, '＋', 'Insert', (b) => insertMenu(b));
     toolBtns.set('style', tbBtn(bar, '●', 'Style', (b) => stylePopup(b)));
     tbBtn(bar, '✔', 'Done', exitModes);
@@ -690,9 +696,15 @@ function refreshMarks() {
   for (const [k, b] of toolBtns) {
     let on = false;
     if (k === 'shapes') { on = isShape(activeTool); b.querySelector('.i').textContent = shapeIcon(lastShape); }
-    else if (k === 'style') { const i = b.querySelector('.i'); i.style.color = currentInk(); i.style.textShadow = '0 0 1px #888'; }
+    else if (k === 'style') {
+      const i = b.querySelector('.i'), l = b.querySelector('.l'), opt = activeTool === TOOL.ERASER || activeTool === TOOL.LASER;
+      i.textContent = opt ? '⚙' : '●';
+      i.style.color = opt ? '' : currentInk(); i.style.textShadow = opt ? '' : '0 0 1px #888';
+      l.textContent = opt ? 'Options' : 'Style';
+    }
     else if (typeof k === 'string' && k[0] === 's') on = +k.slice(1) === selShape;
     else on = k === activeTool;
+    if (k === TOOL.ERASER) b.querySelector('.l').textContent = S.get('eraserMode') === 'precise' ? 'Precise' : 'Eraser';
     b.classList.toggle('on', on);
   }
 }
@@ -746,7 +758,9 @@ function activateTool(t) {
   refreshMarks();
   if (t === TOOL.MOVE) toast('Tap an item to select · drag to move · corners resize');
   if (t === TOOL.LASSO) toast('Draw a loop around items · then drag inside to move, corners to resize');
-  if (cur.pv.penSeen && !isPick(t)) toast('Apple Pencil writes, finger scrolls');
+  if (t === TOOL.ERASER) toast(S.get('eraserMode') === 'precise' ? 'Precision eraser — rub over just the part to remove (⚙ Options to change)' : 'Stroke eraser — touch a stroke to remove it (⚙ Options for precision mode)', 3000);
+  else if (t === TOOL.LASER) toast(S.get('laserFade') ? `Laser — marks fade after ${S.get('laserDur')} s (⚙ Options)` : 'Laser — marks stay until cleared (⚙ Options)', 3000);
+  else if (cur.pv.penSeen && !isPick(t)) toast('Apple Pencil writes, finger scrolls');
 }
 
 function shapesMenu(b) {
@@ -769,7 +783,52 @@ function insertMenu(b) {
   ], r.left, r.top - 110);
 }
 
+function applyToolPrefs(pv) {
+  pv.eraserMode = S.get('eraserMode'); pv.eraserSize = S.get('eraserSize');
+  pv.laserFade = S.get('laserFade'); pv.laserDur = S.get('laserDur');
+}
+
+function eraserOptions() {
+  const box = el('div'), modes = el('div', { class: 'presets' });
+  const mk = (mode, title) => el('button', { text: title, onclick: () => { S.set('eraserMode', mode); docs.forEach(x => applyToolPrefs(x.pv)); paint(); refreshMarks(); } });
+  const bStroke = mk('stroke', '🧽 Stroke eraser'), bPrecise = mk('precise', '✏️ Precision eraser');
+  modes.append(bStroke, bPrecise);
+  const desc = el('div', { class: 'hint' });
+  const size = el('input', { type: 'range', min: 4, max: 40, value: S.get('eraserSize') });
+  const sizeL = el('div', { class: 'lbl' });
+  const dot = el('div', { style: { margin: '6px auto', borderRadius: '50%', border: '1.5px solid var(--muted)' } });
+  const paint = () => {
+    const p = S.get('eraserMode') === 'precise';
+    bStroke.style.outline = p ? '' : '2px solid var(--accent)';
+    bPrecise.style.outline = p ? '2px solid var(--accent)' : '';
+    desc.textContent = p ? 'Erases only the exact part you rub over — for fixing a letter, a symbol or part of a diagram.' : 'Touch or swipe over a stroke to remove the whole stroke. Only strokes you actually touch are removed, even when they overlap.';
+    sizeL.textContent = 'Precision eraser size: ' + size.value + ' px';
+    dot.style.width = dot.style.height = size.value * 2 + 'px';
+    size.disabled = !p;
+  };
+  size.addEventListener('input', () => { S.set('eraserSize', +size.value); docs.forEach(x => applyToolPrefs(x.pv)); paint(); });
+  box.append(modes, desc, sizeL, size, dot);
+  paint();
+  dialog({ title: 'Eraser', body: box, buttons: [{ label: 'Done', primary: true }] });
+}
+
+function laserOptions() {
+  const fade = el('input', { type: 'checkbox' }); fade.checked = S.get('laserFade');
+  const dur = el('input', { type: 'range', min: 1, max: 10, step: 0.5, value: S.get('laserDur') });
+  const durL = el('div', { class: 'lbl' });
+  const paint = () => { durL.textContent = 'Disappear after: ' + (+dur.value).toFixed(1) + ' s'; dur.disabled = !fade.checked; };
+  const apply = () => { S.set('laserFade', fade.checked); S.set('laserDur', +dur.value); docs.forEach(x => applyToolPrefs(x.pv)); paint(); refreshMarks(); };
+  fade.addEventListener('change', apply); dur.addEventListener('input', apply);
+  paint();
+  dialog({ title: 'Laser pointer', body: el('div', {},
+    el('label', {}, fade, 'Fade away automatically (blinking mode)'), durL, dur,
+    el('div', { class: 'hint', text: 'Turn fading off for persistent mode: marks stay until you clear them or switch tools. Laser marks are never saved into the PDF.' })),
+    buttons: [{ label: 'Clear laser marks', action: () => { docs.forEach(x => x.pv.clearLaser()); } }, { label: 'Done', primary: true }] });
+}
+
 function stylePopup() {
+  if (activeTool === TOOL.ERASER) return eraserOptions();
+  if (activeTool === TOOL.LASER) return laserOptions();
   const sel = cur && isPick(activeTool) ? cur.pv.getSelection() : [];
   const box = el('div');
   const sw = el('div', { class: 'swatches' });
