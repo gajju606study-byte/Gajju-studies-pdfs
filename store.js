@@ -62,7 +62,7 @@ export async function hashId(bytes) {
 const DEF = {
   theme: 0, layout: 0, tabs: true, night: false, keepOn: false, scribble: true,
   tbPort: 0, tbLand: 3, undoShow: true, undoPos: {},
-  eraserMode: 'stroke', eraserSize: 14, laserFade: true, laserDur: 3.5,
+  eraserMode: 'stroke', eraserSize: 14, laserMode: 'stay', laserDur: 3.5,
 };
 
 export const settings = {

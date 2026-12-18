@@ -759,7 +759,7 @@ function activateTool(t) {
   if (t === TOOL.MOVE) toast('Tap an item to select · drag to move · corners resize');
   if (t === TOOL.LASSO) toast('Draw a loop around items · then drag inside to move, corners to resize');
   if (t === TOOL.ERASER) toast(S.get('eraserMode') === 'precise' ? 'Precision eraser — rub over just the part to remove (⚙ Options to change)' : 'Stroke eraser — touch a stroke to remove it (⚙ Options for precision mode)', 3000);
-  else if (t === TOOL.LASER) toast(S.get('laserFade') ? `Laser — marks fade after ${S.get('laserDur')} s (⚙ Options)` : 'Laser — marks stay until cleared (⚙ Options)', 3000);
+  else if (t === TOOL.LASER) toast(`Laser — marks ${S.get('laserMode') === 'blink' ? 'blink' : 'stay'} for ${S.get('laserDur')} s (⚙ Options)`, 3000);
   else if (cur.pv.penSeen && !isPick(t)) toast('Apple Pencil writes, finger scrolls');
 }
 
@@ -785,7 +785,7 @@ function insertMenu(b) {
 
 function applyToolPrefs(pv) {
   pv.eraserMode = S.get('eraserMode'); pv.eraserSize = S.get('eraserSize');
-  pv.laserFade = S.get('laserFade'); pv.laserDur = S.get('laserDur');
+  pv.laserMode = S.get('laserMode') === 'blink' ? 'blink' : 'stay'; pv.laserDur = S.get('laserDur');
 }
 
 function eraserOptions() {
@@ -813,16 +813,24 @@ function eraserOptions() {
 }
 
 function laserOptions() {
-  const fade = el('input', { type: 'checkbox' }); fade.checked = S.get('laserFade');
-  const dur = el('input', { type: 'range', min: 1, max: 10, step: 0.5, value: S.get('laserDur') });
+  const modes = el('div', { class: 'presets' });
+  const mk = (mode, title) => el('button', { text: title, onclick: () => { S.set('laserMode', mode); docs.forEach(x => applyToolPrefs(x.pv)); paint(); } });
+  const bStay = mk('stay', '🔴 Stay'), bBlink = mk('blink', '✨ Blink');
+  modes.append(bStay, bBlink);
+  const desc = el('div', { class: 'hint' });
+  const dur = el('input', { type: 'range', min: 1, max: 30, step: 0.5, value: S.get('laserDur') });
   const durL = el('div', { class: 'lbl' });
-  const paint = () => { durL.textContent = 'Disappear after: ' + (+dur.value).toFixed(1) + ' s'; dur.disabled = !fade.checked; };
-  const apply = () => { S.set('laserFade', fade.checked); S.set('laserDur', +dur.value); docs.forEach(x => applyToolPrefs(x.pv)); paint(); refreshMarks(); };
-  fade.addEventListener('change', apply); dur.addEventListener('input', apply);
+  const paint = () => {
+    const blink = S.get('laserMode') === 'blink';
+    bStay.style.outline = blink ? '' : '2px solid var(--accent)';
+    bBlink.style.outline = blink ? '2px solid var(--accent)' : '';
+    desc.textContent = blink ? 'The laser mark keeps blinking on and off for the set time, then disappears.' : 'The laser mark stays visible for the set time, then disappears.';
+    durL.textContent = (blink ? 'Blink for: ' : 'Stay for: ') + (+dur.value).toFixed(1) + ' s';
+  };
+  dur.addEventListener('input', () => { S.set('laserDur', +dur.value); docs.forEach(x => applyToolPrefs(x.pv)); paint(); });
   paint();
-  dialog({ title: 'Laser pointer', body: el('div', {},
-    el('label', {}, fade, 'Fade away automatically (blinking mode)'), durL, dur,
-    el('div', { class: 'hint', text: 'Turn fading off for persistent mode: marks stay until you clear them or switch tools. Laser marks are never saved into the PDF.' })),
+  dialog({ title: 'Laser pointer', body: el('div', {}, modes, desc, durL, dur,
+    el('div', { class: 'hint', text: 'Laser marks are never saved into the PDF.' })),
     buttons: [{ label: 'Clear laser marks', action: () => { docs.forEach(x => x.pv.clearLaser()); } }, { label: 'Done', primary: true }] });
 }
 

@@ -278,7 +278,29 @@ export function widthFactor(p) { return 0.42 + 1.16 * p; }
 
 /** Catmull-Rom resample of the centre line, then left/right offsets with round caps.
  *  Splits at sharp cusps so fast zig-zags never produce spikes. Returns [[x,y,x,y…], …]. */
+/** Removes Pencil hardware shake: Gaussian average along the stroke over ~2 sample spacings.
+ *  Samples are stored ~1 screen px apart, so this smooths about 1-2 px on screen at the zoom it was
+ *  written at — far below letter size — and leaves fast, sparse segments and sharp corners alone. */
+function deshake(pts, width) {
+  const n = pts.length / 2;
+  if (n < 5) return pts;
+  const seg = [];
+  for (let i = 1; i < n; i++) seg.push(Math.hypot(pts[2 * i] - pts[2 * i - 2], pts[2 * i + 1] - pts[2 * i - 1]));
+  const sorted = seg.slice().sort((a, b) => a - b), med = sorted[sorted.length >> 1] || 0;
+  if (!(med > 0)) return pts;
+  const sig = Math.min(2.2 * med, 0.8 * width), lim = 3 * sig, out = pts.slice();
+  const acc = [0]; for (let i = 0; i < seg.length; i++) acc.push(acc[i] + seg[i]);
+  for (let i = 1; i < n - 1; i++) {
+    let sx = 0, sy = 0, sw = 0;
+    for (let j = i; j >= 0 && acc[i] - acc[j] <= lim; j--) { const d = acc[i] - acc[j], w = Math.exp(-d * d / (2 * sig * sig)); sx += w * pts[2 * j]; sy += w * pts[2 * j + 1]; sw += w; }
+    for (let j = i + 1; j < n && acc[j] - acc[i] <= lim; j++) { const d = acc[j] - acc[i], w = Math.exp(-d * d / (2 * sig * sig)); sx += w * pts[2 * j]; sy += w * pts[2 * j + 1]; sw += w; }
+    out[2 * i] = sx / sw; out[2 * i + 1] = sy / sw;
+  }
+  return out;
+}
+
 export function inkOutline(pts, pr, width) {
+  pts = deshake(pts, width);
   const n = pts.length / 2;
   const R = (i) => width / 2 * widthFactor(pr ? pr[i] : 0.5);
   if (n === 0) return [];
@@ -287,10 +309,17 @@ export function inkOutline(pts, pr, width) {
   const step = Math.max(0.3, width * 0.3);
   const sx = [], sy = [], sr = [];
   const P = (i) => { i = Math.max(0, Math.min(n - 1, i)); return [pts[2 * i], pts[2 * i + 1]]; };
-  // turn sharpness at point i: cosine between incoming and outgoing direction (1 = straight)
+  // Turn sharpness at point i, measured between points about one pen-width away on either side
+  // (1 = straight). Looking only at neighbouring samples would read hand tremor as corners.
+  const D = Math.max(1.2, width * 1.2);
+  const reach = (i, dir) => {
+    const [x0, y0] = P(i);
+    for (let j = i + dir; j >= 0 && j < n; j += dir) if (Math.hypot(pts[2 * j] - x0, pts[2 * j + 1] - y0) >= D) return P(j);
+    return P(dir < 0 ? 0 : n - 1);
+  };
   const turn = (i) => {
     if (i <= 0 || i >= n - 1) return 1;
-    const [ax, ay] = P(i - 1), [bx, by] = P(i), [cx, cy] = P(i + 1);
+    const [ax, ay] = reach(i, -1), [bx, by] = P(i), [cx, cy] = reach(i, 1);
     const ux = bx - ax, uy = by - ay, vx = cx - bx, vy = cy - by, d = Math.hypot(ux, uy) * Math.hypot(vx, vy);
     return d ? (ux * vx + uy * vy) / d : 1;
   };
@@ -298,7 +327,7 @@ export function inkOutline(pts, pr, width) {
     const p0 = P(i - 1), p1 = P(i), p2 = P(i + 1), p3 = P(i + 2);
     const L = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]), k = Math.max(1, Math.ceil(L / step)), r1 = R(i), rr2 = R(i + 1);
     // keep corners exactly as written (√, Σ, angles, arrows); smooth only genuine curves
-    const corner = turn(i) < 0.55 || turn(i + 1) < 0.55;
+    const corner = turn(i) < 0.3 || turn(i + 1) < 0.3;
     for (let j = 0; j < k; j++) {
       const t = j / k;
       if (corner) { sx.push(p1[0] + (p2[0] - p1[0]) * t); sy.push(p1[1] + (p2[1] - p1[1]) * t); }
@@ -314,13 +343,23 @@ export function inkOutline(pts, pr, width) {
     X.push(sx[i]); Y.push(sy[i]); Rr.push(sr[i]);
   }
   if (X.length === 1) return [circlePoly(X[0], Y[0], Rr[0], 16)];
-  // 2) split into runs at cusps (direction change > ~110°)
+  // gentle width smoothing so pressure noise never shows as a bumpy edge
+  if (Rr.length > 4) { const c = Rr.slice(); for (let i = 2; i < Rr.length - 2; i++) Rr[i] = (c[i - 2] + 2 * c[i - 1] + 3 * c[i] + 2 * c[i + 1] + c[i + 2]) / 9; }
+  // 2) split into runs at real cusps (direction reverses by > ~110° over a pen-width), once per cusp
+  const m = Math.max(1, Math.round(D / step));
+  const cosAt = (i) => {
+    const a = Math.max(0, i - m), b = Math.min(X.length - 1, i + m);
+    const ax = X[i] - X[a], ay = Y[i] - Y[a], bx = X[b] - X[i], by = Y[b] - Y[i];
+    const d = Math.hypot(ax, ay) * Math.hypot(bx, by);
+    return d ? (ax * bx + ay * by) / d : 1;
+  };
   const runs = [];
   let start = 0;
   for (let i = 1; i < X.length - 1; i++) {
-    const ax = X[i] - X[i - 1], ay = Y[i] - Y[i - 1], bx = X[i + 1] - X[i], by = Y[i + 1] - Y[i];
-    const c = (ax * bx + ay * by) / (Math.hypot(ax, ay) * Math.hypot(bx, by) || 1);
-    if (c < -0.35) { runs.push([start, i]); start = i; }
+    if (cosAt(i) >= -0.35) continue;
+    let best = i, bc = cosAt(i);
+    while (i + 1 < X.length - 1 && cosAt(i + 1) < -0.35) { i++; const c = cosAt(i); if (c < bc) { bc = c; best = i; } }
+    if (best - start >= 1) { runs.push([start, best]); start = best; }
   }
   runs.push([start, X.length - 1]);
   // 3) outline each run
@@ -330,7 +369,7 @@ export function inkOutline(pts, pr, width) {
     const Lx = [], Ly = [], Rx = [], Ry = [];
     let nx = 0, ny = 0;
     for (let i = a; i <= b; i++) {
-      const i0 = Math.max(a, i - 1), i1 = Math.min(b, i + 1);
+      const i0 = Math.max(a, i - 2), i1 = Math.min(b, i + 2);
       let dx = X[i1] - X[i0], dy = Y[i1] - Y[i0];
       const d = Math.hypot(dx, dy);
       if (d > 1e-6) { nx = -dy / d; ny = dx / d; }

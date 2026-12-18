@@ -35,7 +35,7 @@ export class PdfView {
     this.ignored = new Set();          // palm / finger pointers rejected while the Pencil is down
     this.eraserMode = 'stroke';        // 'stroke' | 'precise'
     this.eraserSize = 14;              // screen px radius for the precision eraser
-    this.laser = []; this.laserTip = null; this.laserFade = true; this.laserDur = 3.5;
+    this.laser = []; this.laserTip = null; this.laserMode = 'stay'; this.laserDur = 3.5;
     this.cursor = null;
     this.dpr = Math.max(1, window.devicePixelRatio || 1);
     this.W = 0; this.H = 0;
@@ -582,6 +582,9 @@ export class PdfView {
     c.addEventListener('pointermove', e => this.onMove(e));
     c.addEventListener('pointerup', e => this.onUp(e));
     c.addEventListener('pointercancel', e => this.onUp(e, true));
+    // a lost pointer must never stay "down" (a stuck Pencil would block every finger afterwards)
+    c.addEventListener('lostpointercapture', e => { if (this.pointers.has(e.pointerId)) this.onUp(e, true); });
+    window.addEventListener('pointerup', e => { if (this.pointers.has(e.pointerId)) this.onUp(e); });
     c.addEventListener('wheel', e => this.onWheel(e), { passive: false });
     // iOS: stop Safari's own scroll / magnifier / double-tap zoom from interfering with the Pencil
     const stop = (e) => { if (e.cancelable) e.preventDefault(); };
@@ -640,9 +643,9 @@ export class PdfView {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     // ---- palm rejection: while the Pencil is on the glass, every finger/palm contact is ignored,
     // and a palm that was already resting is dropped the moment the Pencil lands.
-    if (e.pointerType === 'touch' && this.penDown()) { this.ignored.add(e.pointerId); return; }
-    // a broad contact (side of the hand) is a palm, not a finger, once a Pencil has been used
-    if (e.pointerType === 'touch' && this.penSeen && Math.max(e.width || 0, e.height || 0) > 44) { this.ignored.add(e.pointerId); return; }
+    // A touch that lands while the Pencil is down (or within 250 ms of lifting it between words) is the palm.
+    // Fingers are never rejected by contact size: iPadOS reports ordinary fingertips as ~40-60 px wide.
+    if (e.pointerType === 'touch' && (this.penDown() || performance.now() - (this.penUpAt || 0) < 250)) { this.ignored.add(e.pointerId); return; }
     if (e.pointerType === 'pen') {
       this.penSeen = true;
       for (const [id, p] of [...this.pointers]) {
@@ -654,7 +657,7 @@ export class PdfView {
       if (this.gesture && this.gesture.type === 'touch') {
         // undo any nudge a resting hand gave the page just before the Pencil landed
         const g0 = this.gesture;
-        if (g0.kind === 'pan' && performance.now() - g0.t0 < 1500 && this.zoom === g0.zoom0) { this.sx = g0.sx0; this.sy = g0.sy0; this.clamp(); this.invalidate(); }
+        if (g0.kind === 'pan' && performance.now() - g0.t0 < 3000 && this.zoom === g0.zoom0) { this.sx = g0.sx0; this.sy = g0.sy0; this.clamp(); this.invalidate(); }
         this.cancelGesture();
       }
     }
@@ -745,6 +748,7 @@ export class PdfView {
   onUp(e, cancel) {
     if (this.ignored.has(e.pointerId)) { this.ignored.delete(e.pointerId); return; }
     if (!this.pointers.has(e.pointerId)) return;
+    if (this.pointers.get(e.pointerId).type === 'pen') this.penUpAt = performance.now();
     this.pointers.delete(e.pointerId);
     clearTimeout(this.lpTimer);
     if (this.pinch) {
@@ -871,14 +875,15 @@ export class PdfView {
   drawMove(x, y, ev) {
     const a = this.drawing;
     if (!a) return;
-    const [qx, qy] = this.toPage(a.page, x, y);
-    if (a.isTwoPoint()) { a.setEnd(qx, qy); this.invalidateWet(); return; }
+    if (a.isTwoPoint()) { const [qx, qy] = this.toPage(a.page, x, y); a.setEnd(qx, qy); this.invalidateWet(); return; }
+    this.tail = [x, y];
     const last = this.lastPt;
-    // ignore sub-pixel jitter but never drop real movement
-    if (last && Math.hypot(x - last[0], y - last[1]) < 0.5) return;
+    // keep ~1 screen px between stored points (denser only adds noise, never detail)
+    if (last && Math.hypot(x - last[0], y - last[1]) < 1) return;
+    const [qx, qy] = this.toPage(a.page, x, y);
     if (a.type === T.PEN) {
       const raw = this.pressureOf(ev, x, y);
-      this.prSmooth = this.prSmooth * 0.45 + raw * 0.55; // light smoothing of pressure only, never of position
+      this.prSmooth = this.prSmooth * 0.7 + raw * 0.3; // pressure changes gradually, so the edge stays clean
       if (a.pts.length === 4 && a.pts[0] === a.pts[2] && a.pts[1] === a.pts[3]) { a.pts.length = 2; a.pr.length = 1; }
       a.add(qx, qy, this.prSmooth);
     } else a.add(qx, qy);
@@ -891,6 +896,12 @@ export class PdfView {
     this.predicted = [];
     this.lastPt = null;
     if (!a) { this.invalidateWet(); return; }
+    // the stroke ends exactly where the Pencil lifted, even if that last move was under 1 px
+    if (this.tail && (a.type === T.PEN || a.type === T.HIGHLIGHT) && this.lastPt && (this.tail[0] !== this.lastPt[0] || this.tail[1] !== this.lastPt[1])) {
+      const [ex, ey] = this.toPage(a.page, this.tail[0], this.tail[1]);
+      if (a.type === T.PEN) a.add(ex, ey, a.pr[a.pr.length - 1]); else a.add(ex, ey);
+    }
+    this.tail = null;
     if (a.type === T.PEN && !this.realPressure && a.pr && a.pr.length > 6) {
       // natural taper at both ends for finger / mouse writing
       const n = a.pr.length, k = [0.55, 0.7, 0.85];
@@ -942,13 +953,16 @@ export class PdfView {
       const now = performance.now();
       let animating = false;
       this.laser = this.laser.filter(L => {
+        // 'stay': solid for the set time, then a short fade.  'blink': flashes on/off for the set time.
         let alpha = 1;
-        if (this.laserFade && L.end) {
+        if (L.end) {
           const age = (now - L.end) / 1000;
-          if (age > this.laserDur) alpha = 1 - (age - this.laserDur) / 0.5;
+          if (age > this.laserDur) alpha = 1 - (age - this.laserDur) / 0.4;
           if (alpha <= 0) return false;
+          if (this.laserMode === 'blink' && age <= this.laserDur && Math.floor(age / 0.35) % 2 === 1) alpha = 0;
           animating = true;
         }
+        if (alpha === 0) return true;
         const pl = this.left(L.page, s), pt = this.top(L.page, s), p = L.pts;
         ctx.save();
         ctx.globalAlpha = alpha;
