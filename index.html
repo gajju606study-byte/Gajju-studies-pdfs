@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Pdf viewer by Gajju</title>
+<meta name="description" content="Offline PDF viewer and editor">
+<meta name="theme-color" content="#c62828">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Gajju PDF">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+<script src="pdf-lib.min.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+
+<section id="home">
+  <header class="home-head">
+    <div class="logo">📄</div>
+    <h1>Pdf viewer by Gajju</h1>
+    <button class="icon-btn" id="btnSettings" title="Settings">⚙</button>
+  </header>
+  <div class="home-actions">
+    <button class="big-btn" id="btnOpen">📂 Open PDF</button>
+    <button class="big-btn" id="btnImages">🖼 Images → PDF</button>
+  </div>
+  <div class="section-head"><span>Recent</span><button class="link-btn" id="btnClear">Clear</button></div>
+  <div id="recent"></div>
+  <div id="empty" class="empty" hidden>No files yet.<br>Tap “Open PDF”, or drop a PDF here.<br><br>
+    <small>Install: iPad Safari → Share → <b>Add to Home Screen</b>. Mac Chrome/Edge → address bar <b>Install</b> icon. Mac Safari → File → <b>Add to Dock</b>.</small></div>
+  <div class="quote">“Protect Mother Earth as you protect your Mother”<small>Quote by Gajju</small></div>
+  <footer id="dockWrap">
+    <div class="section-head"><span>Dock</span></div>
+    <div id="dock"></div>
+    <div id="dockHint" class="hint">Long-press (or right-click) a recent file → Keep in dock</div>
+  </footer>
+</section>
+
+<section id="viewer" hidden>
+  <div id="area"></div>
+  <div id="chrome">
+    <div id="topbar">
+      <button class="icon-btn" id="btnHome" title="Home">‹</button>
+      <div id="title"></div>
+      <button class="icon-btn" id="btnSearch" title="Search (⌘F)">🔍</button>
+      <button class="icon-btn" id="btnMenu" title="Menu">⋮</button>
+    </div>
+    <div id="tabs"></div>
+  </div>
+</section>
+
+<div id="toast"></div>
+<div id="overlay"></div>
+<input type="file" id="filePdf" accept="application/pdf,.pdf" multiple hidden>
+<input type="file" id="fileImg" accept="image/*" multiple hidden>
+<input type="file" id="fileMerge" accept="application/pdf,.pdf" hidden>
+<input type="file" id="fileInsert" accept="image/*" hidden>
+<div id="print"></div>
+</body>
+</html>
